@@ -54,3 +54,24 @@ Known gaps: the deepest ETH/USDG v4 pool ($28M) is a hooked dynamic-fee pool, ou
 contract v2's hook allowlist. The phone also silently lost every v3 pool on both chains until
 today: Metro's dev-only lazy bundling resolved the shared lib's `import("./v3core")` against the
 phone project root (mobile/metro.config.js now redirects it).
+
+## 2026-10-22 — Swap indexer stalled for three weeks: v3 pool addresses in the v4 pool-id filter
+Since v3 and Aerodrome pools shipped (2026-09-30) the swap cron failed every five minutes on both
+chains with "bytes20 does not match expected size bytes32" and the cursor never moved. Cause: the
+indexer built one list from every listed market's pool id and passed it as the PoolManager Swap
+`id` topic filter; v3-style pools are contracts whose id is a 20-byte address, viem rejects the
+whole filter before any RPC call, and the catch logged it as a slow RPC and gave up. The route
+answered 200 regardless, so nothing noticed.
+
+Fix: `swapIndexPlan.ts` (pure, tested) splits markets by protocol: bytes32 ids go to the v4 topic
+filter on the PoolManager; v3 and Aerodrome pools are indexed from their own contracts with the v3
+Swap event (same signature on Slipstream; fee comes from the market since the event has none),
+stored in the same table keyed by pool address. Mis-shaped ids are skipped and logged, never
+padded. A failed chunk is recorded on the run and the route answers 500 so Vercel's cron status
+shows it. Two things found on the way: a v3-heavy Base chunk carries ~10k swaps, so inserts are
+now 400 rows per statement; Alchemy rejects address-list log filters above 10k blocks on Robinhood
+Chain, so that chain walks 10k-block chunks (the v4 filter alone had been doing 40k). A cursor that
+fell behind the eight-day retention window resumes at the window's floor instead of replaying
+blocks whose rows would be deleted on landing; readers never look past that floor. Schedules,
+retention and the time-budget exits are unchanged; Neon stays on its 0.5–1 CU autoscale.
+Expect roughly 175k swap rows a day across both chains (most from v3 pools), about 1.4M live rows.

@@ -3,9 +3,10 @@ import { CHAINS, CHAIN_IDS, type ChainId } from "./chain";
 import { ensureSchema, sql } from "./db";
 import { marketsOnChain } from "./markets";
 import { publicClientFor } from "./onchain";
+import { poolFilters, startBlock, swapInsert, type SwapRow } from "./swapIndexPlan";
 
 /**
- * The swap index: every Uniswap v4 Swap in a listed pool, kept in Neon by
+ * The swap index: every Swap in a listed pool, kept in Neon by
  * a cron so the activity engine (today's earnings, the trade feed), rung
  * notifications and the Targets keeper read one table instead of each
  * rescanning a day of logs through the RPC.
@@ -17,13 +18,23 @@ import { publicClientFor } from "./onchain";
  * falls back to the RPC (see activity.ts).
  */
 
+/** Uniswap v4: the PoolManager emits one event for every pool, keyed by pool id. */
 export const SWAP_EVENT = parseAbiItem(
   "event Swap(bytes32 indexed id, address indexed sender, int128 amount0, int128 amount1, uint160 sqrtPriceX96, uint128 liquidity, int24 tick, uint24 fee)",
 );
+/** Uniswap v3 and Aerodrome Slipstream: each pool contract emits its own, with no fee field. */
+export const V3_SWAP_EVENT = parseAbiItem(
+  "event Swap(address indexed sender, address indexed recipient, int256 amount0, int256 amount1, uint160 sqrtPriceX96, uint128 liquidity, int24 tick)",
+);
 export const BLOCKS_PER_DAY: Record<ChainId, bigint> = { 8453: 43_200n, 4663: 345_600n };
 // Base's RPC (CDP) is slow on wide multi-pool log filters, so its chunks are
-// small; Robinhood's (Alchemy) takes 40k blocks (~3 hours) in one call
-const CHUNK: Record<ChainId, bigint> = { 8453: 4_000n, 4663: 40_000n };
+// small. Robinhood's (Alchemy) answered 40k blocks for the v4 topic filter but
+// rejects an address-list filter (the v3 pools) above 10k blocks, so both
+// filters there walk 10k at a time (~40 minutes of chain per call).
+const CHUNK: Record<ChainId, bigint> = { 8453: 4_000n, 4663: 10_000n };
+// rows per INSERT: a v3-heavy chunk carries ~10k swaps, which one-row-at-a-time
+// inserts could not land inside the function's time limit
+const INSERT_BATCH = 400;
 const KEEP_DAYS = 8n;
 
 export type IndexedSwap = {
@@ -58,41 +69,69 @@ export async function readSwaps(chainId: ChainId, poolId: `0x${string}`, fromBlo
   }));
 }
 
-export type IndexRun = { chainId: ChainId; from: bigint; to: bigint; inserted: number; done: boolean };
+export type IndexRun = {
+  chainId: ChainId;
+  from: bigint;
+  to: bigint;
+  inserted: number;
+  done: boolean;
+  /** Set when a chunk failed; the cursor stayed before it and the next run retries. */
+  error?: string;
+};
+
+/** First line only, no secrets: provider messages can carry RPC URLs with keys. */
+function brief(e: unknown): string {
+  return String((e as Error)?.message ?? e)
+    .split("\n")[0]
+    .replace(/https?:\/\/\S+/g, "<url>")
+    .slice(0, 160);
+}
 
 /** Advance one chain's cursor toward the head within `budgetMs`. */
 export async function indexSwaps(chainId: ChainId, budgetMs = 20_000): Promise<IndexRun> {
   await ensureSchema();
   const q = sql();
   const client = publicClientFor(chainId);
-  const pools = marketsOnChain(chainId).map((m) => m.pool.poolId.toLowerCase() as `0x${string}`);
+  const filters = poolFilters(marketsOnChain(chainId));
+  for (const skip of filters.skipped) console.error(`swap index ${chainId}: skipping ${skip.slug}: ${skip.reason}`);
+  const feeOf = new Map(filters.v3.map((p) => [p.address, p.fee]));
+  const v3Addresses = filters.v3.map((p) => p.address);
   const head = await client.getBlockNumber();
   const cursor = await swapCursor(chainId);
-  // first run: one day back, which is all the activity engine needs today
-  const from = cursor !== null ? cursor + 1n : head - BLOCKS_PER_DAY[chainId];
+  const from = startBlock(cursor, head, BLOCKS_PER_DAY[chainId], KEEP_DAYS);
   const start = Date.now();
   let inserted = 0;
   let at = from;
+  let error: string | undefined;
   const pm = CHAINS[chainId].uniswap.v4.poolManager;
   while (at <= head) {
     if (Date.now() - start > budgetMs) break;
     const to = at + CHUNK[chainId] - 1n < head ? at + CHUNK[chainId] - 1n : head;
-    let logs: Awaited<ReturnType<typeof client.getLogs<typeof SWAP_EVENT>>> = [];
-    if (pools.length) {
-      try {
-        logs = await client.getLogs({ address: pm, event: SWAP_EVENT, args: { id: pools }, fromBlock: at, toBlock: to });
-      } catch (e) {
-        // a slow RPC answer must not kill the run; the cursor stays where it is
-        console.error(`swap index ${chainId} ${at}-${to}: ${(e as Error).message.split("\n")[0].slice(0, 120)}`);
-        break;
+    const rows: SwapRow[] = [];
+    try {
+      if (filters.v4Ids.length) {
+        const logs = await client.getLogs({ address: pm, event: SWAP_EVENT, args: { id: filters.v4Ids }, fromBlock: at, toBlock: to });
+        for (const l of logs) {
+          rows.push({ poolId: l.args.id!.toLowerCase() as `0x${string}`, block: l.blockNumber, logIndex: l.logIndex, txHash: l.transactionHash, sender: l.args.sender!, amount0: l.args.amount0!, amount1: l.args.amount1!, sqrtPriceX96: l.args.sqrtPriceX96!, liquidity: l.args.liquidity!, tick: l.args.tick!, fee: l.args.fee! });
+        }
       }
+      if (v3Addresses.length) {
+        const logs = await client.getLogs({ address: v3Addresses, event: V3_SWAP_EVENT, fromBlock: at, toBlock: to });
+        for (const l of logs) {
+          const poolId = l.address.toLowerCase() as `0x${string}`;
+          rows.push({ poolId, block: l.blockNumber, logIndex: l.logIndex, txHash: l.transactionHash, sender: l.args.sender!, amount0: l.args.amount0!, amount1: l.args.amount1!, sqrtPriceX96: l.args.sqrtPriceX96!, liquidity: l.args.liquidity!, tick: l.args.tick!, fee: feeOf.get(poolId) ?? 0 });
+        }
+      }
+    } catch (e) {
+      // a failed chunk must not kill the run or move the cursor past it; the next run retries
+      error = brief(e);
+      console.error(`swap index ${chainId} ${at}-${to}: ${error}`);
+      break;
     }
-    for (const l of logs) {
-      const r = await q`INSERT INTO swaps (chain_id, pool_id, block, log_index, tx_hash, sender, amount0, amount1, sqrt_price, liquidity, tick, fee)
-        VALUES (${chainId}, ${l.args.id!.toLowerCase()}, ${l.blockNumber.toString()}, ${l.logIndex}, ${l.transactionHash}, ${l.args.sender!.toLowerCase()},
-                ${l.args.amount0!.toString()}, ${l.args.amount1!.toString()}, ${l.args.sqrtPriceX96!.toString()}, ${l.args.liquidity!.toString()}, ${l.args.tick!}, ${l.args.fee!})
-        ON CONFLICT (chain_id, tx_hash, log_index) DO NOTHING RETURNING 1`;
-      inserted += (r as unknown[]).length;
+    for (let i = 0; i < rows.length; i += INSERT_BATCH) {
+      const { text, params } = swapInsert(chainId, rows.slice(i, i + INSERT_BATCH));
+      const res = await q.query(text, params);
+      inserted += (res as unknown[]).length;
     }
     await q`INSERT INTO swap_cursor (chain_id, head) VALUES (${chainId}, ${to.toString()})
             ON CONFLICT (chain_id) DO UPDATE SET head = EXCLUDED.head, updated_at = now()`;
@@ -101,13 +140,21 @@ export async function indexSwaps(chainId: ChainId, budgetMs = 20_000): Promise<I
   // keep eight days; older rows serve nothing we show
   const floor = head - BLOCKS_PER_DAY[chainId] * KEEP_DAYS;
   await q`DELETE FROM swaps WHERE chain_id = ${chainId} AND block < ${floor.toString()}`;
-  return { chainId, from, to: at - 1n, inserted, done: at > head };
+  return { chainId, from, to: at - 1n, inserted, done: at > head, ...(error ? { error } : {}) };
 }
 
-/** Run every chain, splitting the budget. */
+/** Run every chain, splitting the budget. One chain's failure never stops the others. */
 export async function indexAllChains(budgetMs = 45_000): Promise<IndexRun[]> {
   const per = Math.floor(budgetMs / CHAIN_IDS.length);
   const out: IndexRun[] = [];
-  for (const id of CHAIN_IDS) out.push(await indexSwaps(id, per));
+  for (const id of CHAIN_IDS) {
+    try {
+      out.push(await indexSwaps(id, per));
+    } catch (e) {
+      const error = brief(e);
+      console.error(`swap index ${id}: ${error}`);
+      out.push({ chainId: id, from: 0n, to: 0n, inserted: 0, done: false, error });
+    }
+  }
   return out;
 }
