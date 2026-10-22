@@ -3,7 +3,7 @@ import { CHAINS, CHAIN_IDS, type ChainId } from "./chain";
 import { ensureSchema, sql } from "./db";
 import { marketsOnChain } from "./markets";
 import { publicClientFor } from "./onchain";
-import { poolFilters, startBlock, swapInsert, type SwapRow } from "./swapIndexPlan";
+import { growSpan, isResponseTooLarge, poolFilters, shrinkSpan, startBlock, swapInsert, type SwapRow } from "./swapIndexPlan";
 
 /**
  * The swap index: every Swap in a listed pool, kept in Neon by
@@ -27,11 +27,12 @@ export const V3_SWAP_EVENT = parseAbiItem(
   "event Swap(address indexed sender, address indexed recipient, int256 amount0, int256 amount1, uint160 sqrtPriceX96, uint128 liquidity, int24 tick)",
 );
 export const BLOCKS_PER_DAY: Record<ChainId, bigint> = { 8453: 43_200n, 4663: 345_600n };
-// Base's RPC (CDP) is slow on wide multi-pool log filters, so its chunks are
-// small. Robinhood's (Alchemy) answered 40k blocks for the v4 topic filter but
-// rejects an address-list filter (the v3 pools) above 10k blocks, so both
-// filters there walk 10k at a time (~40 minutes of chain per call).
-const CHUNK: Record<ChainId, bigint> = { 8453: 4_000n, 4663: 10_000n };
+// Default span per chunk. Providers cap one answer (Alchemy: 10k logs, or
+// any size within 5k blocks; CDP: a byte limit), and the v3 pools are busy
+// enough that a 4k-block Base chunk or a 10k-block Robinhood chunk trips it
+// in the busy hours, so the loop halves the span on a cap error and grows
+// it back after a clean chunk (see shrinkSpan / growSpan).
+const CHUNK: Record<ChainId, bigint> = { 8453: 2_000n, 4663: 5_000n };
 // rows per INSERT: a v3-heavy chunk carries ~10k swaps, which one-row-at-a-time
 // inserts could not land inside the function's time limit
 const INSERT_BATCH = 400;
@@ -81,7 +82,10 @@ export type IndexRun = {
 
 /** First line only, no secrets: provider messages can carry RPC URLs with keys. */
 function brief(e: unknown): string {
-  return String((e as Error)?.message ?? e)
+  const err = e as { details?: string; shortMessage?: string; message?: string } | undefined;
+  // viem puts the provider's own words in `details`; its `message` is generic
+  const text = err?.details || err?.shortMessage || err?.message || String(e);
+  return text
     .split("\n")[0]
     .replace(/https?:\/\/\S+/g, "<url>")
     .slice(0, 160);
@@ -103,10 +107,11 @@ export async function indexSwaps(chainId: ChainId, budgetMs = 20_000): Promise<I
   let inserted = 0;
   let at = from;
   let error: string | undefined;
+  let span = CHUNK[chainId];
   const pm = CHAINS[chainId].uniswap.v4.poolManager;
   while (at <= head) {
     if (Date.now() - start > budgetMs) break;
-    const to = at + CHUNK[chainId] - 1n < head ? at + CHUNK[chainId] - 1n : head;
+    const to = at + span - 1n < head ? at + span - 1n : head;
     const rows: SwapRow[] = [];
     try {
       if (filters.v4Ids.length) {
@@ -123,8 +128,15 @@ export async function indexSwaps(chainId: ChainId, budgetMs = 20_000): Promise<I
         }
       }
     } catch (e) {
+      const msg = brief(e);
+      const smaller = isResponseTooLarge(msg) ? shrinkSpan(span) : null;
+      if (smaller !== null) {
+        // the provider capped the answer: same start, half the span
+        span = smaller;
+        continue;
+      }
       // a failed chunk must not kill the run or move the cursor past it; the next run retries
-      error = brief(e);
+      error = msg;
       console.error(`swap index ${chainId} ${at}-${to}: ${error}`);
       break;
     }
@@ -136,6 +148,7 @@ export async function indexSwaps(chainId: ChainId, budgetMs = 20_000): Promise<I
     await q`INSERT INTO swap_cursor (chain_id, head) VALUES (${chainId}, ${to.toString()})
             ON CONFLICT (chain_id) DO UPDATE SET head = EXCLUDED.head, updated_at = now()`;
     at = to + 1n;
+    span = growSpan(span, CHUNK[chainId]);
   }
   // keep eight days; older rows serve nothing we show
   const floor = head - BLOCKS_PER_DAY[chainId] * KEEP_DAYS;

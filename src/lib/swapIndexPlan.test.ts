@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { encodeEventTopics, parseAbiItem } from "viem";
 import { marketsOnChain } from "./markets";
-import { poolFilters, startBlock, swapInsert, type MarketLike, type SwapRow } from "./swapIndexPlan";
+import { growSpan, isResponseTooLarge, MIN_SPAN, poolFilters, shrinkSpan, startBlock, swapInsert, type MarketLike, type SwapRow } from "./swapIndexPlan";
 
 const V4_SWAP = parseAbiItem(
   "event Swap(bytes32 indexed id, address indexed sender, int128 amount0, int128 amount1, uint160 sqrtPriceX96, uint128 liquidity, int24 tick, uint24 fee)",
@@ -106,5 +106,27 @@ describe("swapInsert", () => {
     expect(text).toMatch(/ON CONFLICT \(chain_id, tx_hash, log_index\) DO NOTHING RETURNING 1$/);
     expect(params.slice(0, 12)).toEqual([8453, ADDR_A, "100", 0, `0x${"ab".repeat(32)}`, "0xabcdef0000000000000000000000000000000001", "-5", "7", (2n ** 96n).toString(), "123", -42, 500]);
     expect(params[14]).toBe("101");
+  });
+});
+
+describe("adaptive chunking", () => {
+  it("recognises the providers' cap messages and nothing else", () => {
+    expect(isResponseTooLarge("Log response size exceeded. You can make eth_getLogs requests with up to a 5,000 block range")).toBe(true);
+    expect(isResponseTooLarge("HTTP response body exceeded the size limit.")).toBe(true);
+    expect(isResponseTooLarge("logs matched by query exceeds limit of 10000")).toBe(true);
+    expect(isResponseTooLarge("query returned more than 10000 results")).toBe(true);
+    expect(isResponseTooLarge('Size of bytes "0x6c56" (bytes20) does not match expected size (bytes32).')).toBe(false);
+    expect(isResponseTooLarge("fetch failed")).toBe(false);
+  });
+  it("halves down to the floor, then gives up", () => {
+    expect(shrinkSpan(4_000n)).toBe(2_000n);
+    expect(shrinkSpan(2_000n)).toBe(1_000n);
+    expect(shrinkSpan(300n)).toBe(MIN_SPAN);
+    expect(shrinkSpan(MIN_SPAN)).toBeNull();
+  });
+  it("grows back toward the default and never past it", () => {
+    expect(growSpan(500n, 4_000n)).toBe(1_000n);
+    expect(growSpan(3_000n, 4_000n)).toBe(4_000n);
+    expect(growSpan(4_000n, 4_000n)).toBe(4_000n);
   });
 });

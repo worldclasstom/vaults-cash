@@ -98,3 +98,28 @@ export function swapInsert(chainId: number, rows: readonly SwapRow[]): { text: s
     params,
   };
 }
+
+/**
+ * Providers cap a log answer (Alchemy: 10k logs, or 5k blocks uncapped; CDP:
+ * a response-size limit) and say so with one of these. A chunk that trips a
+ * cap is retried at half the span; a chunk that succeeds lets the span grow
+ * back toward the chain's default. Anything else is a real failure.
+ */
+export function isResponseTooLarge(message: string): boolean {
+  return /response size|exceeded the size limit|block range|too many|exceeds limit|query returned more than|10,?000/i.test(message);
+}
+
+export const MIN_SPAN = 250n;
+
+/** The span to retry with after a too-large answer, or null when already at the floor. */
+export function shrinkSpan(span: bigint): bigint | null {
+  if (span <= MIN_SPAN) return null;
+  const half = span / 2n;
+  return half < MIN_SPAN ? MIN_SPAN : half;
+}
+
+/** The span for the next chunk after a success: double, never past the chain's default. */
+export function growSpan(span: bigint, max: bigint): bigint {
+  const twice = span * 2n;
+  return twice > max ? max : twice;
+}

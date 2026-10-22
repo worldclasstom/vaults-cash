@@ -69,8 +69,10 @@ Swap event (same signature on Slipstream; fee comes from the market since the ev
 stored in the same table keyed by pool address. Mis-shaped ids are skipped and logged, never
 padded. A failed chunk is recorded on the run and the route answers 500 so Vercel's cron status
 shows it. Two things found on the way: a v3-heavy Base chunk carries ~10k swaps, so inserts are
-now 400 rows per statement; Alchemy rejects address-list log filters above 10k blocks on Robinhood
-Chain, so that chain walks 10k-block chunks (the v4 filter alone had been doing 40k). A cursor that
+now 400 rows per statement; both providers cap one log answer (Alchemy: 10k logs, or any size inside a 5k-block range;
+CDP: a byte limit) and the v3 pools are busy enough to trip it, so the loop now halves the chunk on
+a cap error, retries from the same block, and grows back after a clean chunk (defaults 2k on Base,
+5k on Robinhood; floor 250). The first deploy without this stalled on its third chunk on both chains. A cursor that
 fell behind the eight-day retention window resumes at the window's floor instead of replaying
 blocks whose rows would be deleted on landing; readers never look past that floor. Schedules,
 retention and the time-budget exits are unchanged; Neon stays on its 0.5–1 CU autoscale.
