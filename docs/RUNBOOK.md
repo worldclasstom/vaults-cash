@@ -1,5 +1,10 @@
 # Runbook
 
+> **Closed 2026-12-17.** `vercel.json` sends every vaults.cash URL to
+> oootrading.com (temporary redirect) and all three crons are off. The Vercel
+> project, Neon database and Privy app are kept for now. To reopen, revert the
+> commit that added this note. The schedules below are from before closing.
+
 _Operational knowledge. If it bit us once, it lives here. Rewritten
 2026-09-24 for the Base + Robinhood Chain / Privy smart-wallet build; the
 July entries at the bottom are kept as history._
