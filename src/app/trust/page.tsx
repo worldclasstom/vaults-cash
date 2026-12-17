@@ -90,7 +90,7 @@ export default function TrustPage() {
           <dl className="mt-4 space-y-4 text-sm leading-relaxed">
             {[
               ["What if vaults.cash goes down?", "Anyone can call close once the target has printed, including you, and you can always close a ladder by hand from your own wallet. Nothing depends on our servers being up."],
-              ["What if the price hits the target and falls back before the close?", "The contract has no memory. It closes only if the price is past the target at that moment. If it retraced, the ladder keeps earning and closes on the next cross. Our keeper checks every five minutes."],
+              ["What if the price hits the target and falls back before the close?", "The contract has no memory. It closes only if the price is past the target at that moment. If it retraced, the ladder keeps earning and closes on the next cross. Our keeper checks every hour."],
               ["Can I get out early?", "Yes, any time, from the app, with your own signature. The contract can\u2019t stop you."],
               ["What can vaults.cash change after the fact?", "Only where our fee is sent, and only by the fee wallet proposing a new one that must accept. Fees, rules and behaviour are fixed forever."],
               ["What if there\u2019s a bug?", "We deploy a fixed version. Existing ladders keep the old one, which still can only pay their owners, and anyone can close by hand. Funds are never trapped by a bug in this contract."],

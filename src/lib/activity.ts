@@ -117,8 +117,8 @@ async function poolSwaps(chainId: ChainId, poolId: `0x${string}`): Promise<PoolS
   let logs: SwapLog[];
   let partial: boolean;
   // the swap index (cron, Neon) covers up to its cursor; when that is within
-  // a few minutes of the head, the RPC only has to fetch the tail
-  const STALE = BLOCKS_PER_DAY[chainId] / 96n; // 15 minutes
+  // one hourly run (plus slack) of the head, the RPC only has to fetch the tail
+  const STALE = (BLOCKS_PER_DAY[chainId] * 5n) / 96n; // 75 minutes
   const cursor = process.env.DATABASE_URL ? await swapCursor(chainId).catch(() => null) : null;
   if (cursor !== null && cursor > floor && head - cursor <= STALE && !(hit && hit.head === head)) {
     const [indexed, tail] = await Promise.all([readSwaps(chainId, poolId, floor + 1n), cursor < head ? fetchRange(cursor + 1n, head) : Promise.resolve({ logs: [] as SwapLog[], partial: false })]);

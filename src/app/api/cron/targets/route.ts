@@ -10,7 +10,7 @@ import type { ChainId } from "@/lib/chain";
 export const maxDuration = 60;
 
 /**
- * The Targets keeper. Every few minutes: for each open ladder, read the pool
+ * The Targets keeper. Every hour: for each open ladder, read the pool
  * and decide whether the target has printed or the ladder has expired.
  *
  * Ladders registered with the LadderCloser contract close through it: the

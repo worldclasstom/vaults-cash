@@ -16,7 +16,7 @@ that history is in docs/DECISIONS.md._
 
 ## Next
 
-- **Swap index — SHIPPED 2026-09-26.** `/api/cron/swaps` every five minutes
+- **Swap index — SHIPPED 2026-09-26.** `/api/cron/swaps` every hour (five minutes until 2026-12-17)
   writes every listed pool's Swap events to Neon (eight days, one cursor per
   chain); the activity engine reads the index and fetches only the tail.
 - **Targets — v1 SHIPPED 2026-09-26.** Fourth tab. Sell ladders (up) and

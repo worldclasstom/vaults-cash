@@ -5,7 +5,8 @@ export const maxDuration = 60;
 
 /**
  * Advances the swap index (see lib/swapIndex.ts). Hit by Vercel cron every
- * five minutes. When CRON_SECRET is set, only calls carrying it run; without
+ * hour (hourly, not faster: Neon only sleeps after five idle minutes, so a
+ * five-minute cron bills the database around the clock). When CRON_SECRET is set, only calls carrying it run; without
  * it the route is still safe to expose: idempotent, work-bounded, and it
  * writes only what the chain says.
  *
